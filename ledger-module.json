@@ -1,9 +1,9 @@
 {
   "id": "employees",
   "name": "Employees",
-  "version": "0.16.1",
+  "version": "0.17.0",
   "description": "Track employee time, bill customers for billable hours and run payroll, with time pulled from timesheet.io.",
-  "ledger": ">=0.35.4",
+  "ledger": ">=0.39.0",
   "server": "server.mjs",
   "ui": "ui",
   "nav": {
@@ -15,7 +15,7 @@
   "migrations": "migrations",
   "settings": {
     "tabs": [
-      { "id": "payroll", "label": "Payroll", "help": "The currency everything is in, and the accounts pay runs are posted to. Each can also be chosen when posting." },
+      { "id": "payroll", "label": "Payroll", "help": "The currency everything is in, and the accounts pay runs are posted to. Each employee's net pay becomes a bill in Ledger, paid from the pay run or the Bills page." },
       { "id": "billing", "label": "Billing hours", "help": "Where billed time is recorded, for Sales to invoice." },
       { "id": "timesheet", "label": "timesheet.io", "help": "Keeps Ledger's time entries and timesheet.io's tasks the same, both ways.", "page": "settings.html" }
     ],

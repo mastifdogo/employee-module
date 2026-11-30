@@ -329,9 +329,17 @@ assert.equal(posted.status, "posted");
 const WAGES = "CLR-EMPLOYEES-WAGES"; // the Wages payable clearing account
 const amt = (e, code, side) => e.lines.filter((l) => l.account_code === code).reduce((a, l) => a + Number(l[side]), 0);
 const pe = await journal(posted.journal_entry_id);
-assert.equal(amt(pe, WAGES, "debit_cents"), Number(edited.gross_cents) + 15000);
+// The pay run's own entry clears what was withheld; a bill per employee (Ledger 0.39.0) clears the net pay
+assert.equal(amt(pe, WAGES, "debit_cents"), Number(edited.deductions_cents) + 15000);
 assert.equal(amt(pe, "2300", "credit_cents"), Number(edited.deductions_cents) + 15000);
-assert.equal(amt(pe, "1000", "credit_cents"), Number(edited.net_cents));
+assert.equal(amt(pe, "1000", "credit_cents"), 0);
+assert.deepEqual(posted.bills.map((b) => [b.vendor.name, b.number, b.status]).sort(), [["Ana S.", `PAYRUN-${run.id}`, "paid"], ["Ben Okafor", `PAYRUN-${run.id}`, "paid"], ["Cleo Park", `PAYRUN-${run.id}`, "paid"]]);
+assert.equal(posted.bills.reduce((a, b) => a + Number(b.total_cents), 0), Number(edited.net_cents));
+assert.equal(Number(posted.left_cents), 0);
+const benBill = await ok(call("GET", `/api/v1/bills/${posted.bills.find((b) => b.vendor.name === "Ben Okafor").id}`));
+assert.equal(Number(benBill.total_cents), 5.5 * 5000 - 2500);
+assert.equal(benBill.payments.length, 1);
+assert.equal(amt(await journal(benBill.payments[0].entry_id), "1000", "credit_cents"), 5.5 * 5000 - 2500); // paid from the bank at once
 // The cost per project: hourly pay split by the hours on the run, salaries apart
 // Ana 71 h: Audit 2 h, Website rebuild 10 h, Internal ops 59 h; Ben 5.5 h: Website rebuild 2 h, Internal ops 3.5 h; Cleo: salary
 const byProject = Object.fromEntries((await ok(m("GET", `/pay-runs/${run.id}`))).costs.map((c) => [c.project_name ?? "-", [Number(c.gross_cents), Number(c.employer_cost_cents)]]));
@@ -359,10 +367,49 @@ assert.equal(made.id && (await mt(made.id)).paid, true);
 await ok(m("POST", `/pay-runs/${run.id}/reverse`));
 assert.ok((await ok(m("GET", "/time?show=unpaid"))).data.length > 100);
 for (const e of costEntries) assert.notEqual((await journal(e.id)).reversed_by_id, null); // every entry of it
+assert.ok((await ok(m("GET", `/pay-runs/${run.id}`))).bills.every((b) => b.status === "void")); // its bills voided, their payments reversed
+assert.notEqual((await journal(benBill.payments[0].entry_id)).reversed_by_id, null);
+assert.equal(Number((await ok(call("GET", `/api/v1/accounts/${WAGES}`))).balance_cents), 0);
 assert.equal(Number((await ok(call("GET", "/api/v1/accounts/5200"))).balance_cents), 0);
 await settle();
 assert.equal((await mt("bulk3")).paid, false);
 step("pay run drafted, edited, posted (balanced entry) and reversed; paid in timesheet.io and back");
+
+// Bills (Ledger 0.39.0): posted without paying, the bills are open; paid from the pay run, in part;
+// a payment made in Ledger itself must be taken off before the pay run can be reversed.
+{
+	const r = await ok(m("POST", "/pay-runs", { period_start: day(40), period_end: day(0), pay_date: day(0) }), 201);
+	const p = await ok(m("POST", `/pay-runs/${r.id}/post`, { wages_expense_account: "5200", payroll_liabilities_account: "2300", employer_cost_account: "5210" }));
+	assert.equal(p.status, "posted");
+	assert.ok(p.bills.length === 3 && p.bills.every((b) => b.status === "open"));
+	assert.equal(Number(p.left_cents), Number(p.net_cents));
+	assert.equal(Number((await ok(m("GET", "/pay-runs"))).data.find((x) => x.id === r.id).left_cents), Number(p.net_cents));
+	assert.equal(Number((await ok(call("GET", `/api/v1/accounts/${WAGES}`))).balance_cents), 0);
+	const ana = p.bills.find((b) => b.vendor.name === "Ana S.");
+	const cleo = p.bills.find((b) => b.vendor.name === "Cleo Park");
+	await ok(m("POST", `/pay-runs/${r.id}/pay`, {}), 422);
+	await ok(m("POST", `/pay-runs/${r.id}/pay`, { account_code: "1000", bill_ids: [999999] }), 422);
+	const paidAna = await ok(m("POST", `/pay-runs/${r.id}/pay`, { account_code: "1000", bill_ids: [ana.id] }));
+	assert.equal(paidAna.bills.find((b) => b.id === ana.id).status, "paid");
+	assert.equal(Number(paidAna.left_cents), Number(p.net_cents) - Number(ana.total_cents));
+	// Cleo's bill is paid in part on Ledger's Bills page
+	const viaLedger = await ok(call("POST", `/api/v1/bills/${cleo.id}/payments`, { account_code: "1000", entry_date: day(0), amount_cents: 1000 }));
+	assert.equal(viaLedger.status, "partially_paid");
+	const refused = await m("POST", `/pay-runs/${r.id}/reverse`);
+	assert.equal(refused.status, 409, JSON.stringify(refused.body));
+	assert.equal((await ok(m("GET", `/pay-runs/${r.id}`))).status, "posted"); // nothing changed
+	await ok(call("DELETE", `/api/v1/bills/${cleo.id}/payments/${viaLedger.payments[0].entry_id}`));
+	// the rest paid from the pay run
+	const all = await ok(m("POST", `/pay-runs/${r.id}/pay`, { account_code: "1000" }));
+	assert.ok(all.bills.every((b) => b.status === "paid"));
+	assert.equal(Number(all.left_cents), 0);
+	await ok(m("POST", `/pay-runs/${r.id}/pay`, { account_code: "1000" }), 409); // nothing left
+	await ok(m("POST", `/pay-runs/${r.id}/reverse`));
+	const gone = await ok(m("GET", `/pay-runs/${r.id}`));
+	assert.ok(gone.bills.every((b) => b.status === "void"));
+	assert.equal(Number((await ok(call("GET", `/api/v1/accounts/${WAGES}`))).balance_cents), 0);
+	step("a pay run's net pay is a bill per employee, paid later from the pay run or Ledger's Bills page; reversing voids them");
+}
 
 // A pay run and the books always agree, whatever else is going on: posted with every entry standing,
 // or a draft with every entry reversed.
@@ -373,8 +420,8 @@ if (canPsql) {
 		const now = await ok(m("GET", `/pay-runs/${id}`));
 		const all = await entriesOf(id);
 		const standing = all.filter((e) => e.reversed_by_id == null).length;
-		// 4 cost entries (one per project, and one for the salary) and the pay run's own
-		if (now.status === "posted") assert.equal(standing, 5, `${what}: posted, but only ${standing} of its 5 entries stand`);
+		// 4 cost entries (one per project, and one for the salary), the pay run's own and 3 bills for net pay
+		if (now.status === "posted") assert.equal(standing, 8, `${what}: posted, but only ${standing} of its 8 entries stand`);
 		else assert.deepEqual([now.status, standing], ["draft", 0], `${what}: ${now.status}, with ${standing} of its entries still standing`);
 		assert.equal(Number((await ok(call("GET", `/api/v1/accounts/${WAGES}`))).balance_cents), 0, what);
 		return now.status;

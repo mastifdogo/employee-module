@@ -221,7 +221,8 @@
 	function accountSelect({ types, selected, banksFirst = false, defaults = {} }) {
 		const sel = h("select", { required: true });
 		const fill = (pick) => {
-			const list = st.accounts.filter((a) => types.includes(a.type) && a.currency === cur());
+			// Not clearing accounts people keep hidden, nor customers' and vendors' own accounts.
+			const list = st.accounts.filter((a) => types.includes(a.type) && a.currency === cur() && !a.hidden && !a.entity);
 			const codes = new Set(list.map((a) => a.code));
 			const kids = new Map();
 			for (const a of list) {
@@ -613,7 +614,7 @@
 			data.length === 0
 				? empty("No pay runs yet.")
 				: table(
-						["#No.", "Period", "Pay date", "#Employees", "#Gross", "#Net pay", "", ""],
+						["#No.", "Period", "Pay date", "#Employees", "#Gross", "#Net pay", "#To pay", "", ""],
 						data.map((r) =>
 							h(
 								"tr",
@@ -624,6 +625,7 @@
 								h("td", { class: "n" }, String(r.employees)),
 								h("td", { class: "n" }, `${money(r.gross_cents)} ${r.currency}`),
 								h("td", { class: "n" }, money(r.net_cents)),
+								h("td", { class: "n" }, r.status === "posted" && Number(r.left_cents) > 0 ? money(r.left_cents) : ""),
 								h("td", {}, chip(r.status, r.status === "posted" ? "ok" : r.status === "reversed" ? "bad" : "warn")),
 								h("td", {}, h("button", { class: "plain small", onclick: act(() => go(`#/payroll/${r.id}`)) }, r.status === "draft" && canEdit() ? "Review" : "Open")),
 							),
@@ -670,6 +672,24 @@
 				run.lines.map((l) => h("tr", {}, h("td", {}, l.employee_name, " ", l.pay_type === "salary" && chip("salary")), h("td", { class: "n" }, l.pay_type === "salary" ? "" : hrs(l.minutes)), h("td", { class: "n" }, money(l.rate_cents)), h("td", { class: "n" }, amount(l, "gross_cents")), h("td", { class: "n" }, amount(l, "deductions_cents")), h("td", { class: "n" }, money(l.net_cents)), h("td", { class: "n" }, amount(l, "employer_cost_cents")))),
 				h("tr", {}, h("td", { colspan: 3 }, "Total"), h("td", { class: "n" }, money(run.gross_cents)), h("td", { class: "n" }, money(run.deductions_cents)), h("td", { class: "n" }, money(run.net_cents)), h("td", { class: "n" }, money(run.employer_cost_cents))),
 			),
+			run.bills?.length > 0 && h("h2", {}, "Bills for net pay"),
+			run.bills?.length > 0 && h("p", { class: "muted" }, "Each employee's net pay is a bill in Ledger, with the employee as the vendor. Pay them all here, or each one, in part or in full, from Ledger's Bills page."),
+			run.bills?.length > 0 &&
+				table(
+					["Employee", "#Amount", "#Paid", "#Left", "", ""],
+					run.bills.map((b) =>
+						h(
+							"tr",
+							{},
+							h("td", {}, b.vendor?.name ?? ""),
+							h("td", { class: "n" }, money(b.total_cents)),
+							h("td", { class: "n" }, money(b.paid_cents)),
+							h("td", { class: "n" }, money(b.left_cents)),
+							h("td", {}, chip(b.status.replace("_", " "), b.status === "paid" ? "ok" : b.status === "void" ? "bad" : "warn"), b.overdue ? [" ", chip("overdue", "bad")] : ""),
+							h("td", {}, h("a", { href: b.href, target: "_top" }, "Open bill")),
+						),
+					),
+				),
 			run.costs?.length > 0 && h("h2", {}, "Cost by project"),
 			run.costs?.length > 0 &&
 				h(
@@ -705,6 +725,8 @@
 							onclick: () => {
 								const a = st.summary.accounts;
 								const paid = accountSelect({ types: ["asset", "liability"], banksFirst: true, defaults: { name: "Chequing", type: "asset" } });
+								paid.required = false;
+								if (paid.options[0]) paid.options[0].textContent = "Not now: pay the bills later";
 								const wages = accountSelect({ types: ["expense"], selected: a.wages_expense_account, defaults: { name: "Wages and salaries" } });
 								const liab = accountSelect({ types: ["liability"], selected: a.payroll_liabilities_account, defaults: { name: "Payroll liabilities" } });
 								const emp = accountSelect({ types: ["expense"], selected: a.employer_cost_account, defaults: { name: "Employer payroll costs" } });
@@ -716,23 +738,50 @@
 										"div",
 										{},
 										h("p", {}, `Gross ${moneyC(run.gross_cents)}, net pay ${moneyC(run.net_cents)} to ${run.employees} ${run.employees === 1 ? "employee" : "employees"}, dated ${run.pay_date}.`),
-										h("p", { class: "muted" }, "Posts one journal entry. Posted entries can't be edited, only reversed."),
-										h("div", { class: "row" }, field("Net pay is paid from", paid, "Your bank account, or a wages payable account if you pay later.")),
+										h("p", { class: "muted" }, "Posts the wage costs and enters a bill in Ledger for each employee's net pay, to be paid now or later. Posted entries can't be edited, only reversed."),
+										h("div", { class: "row" }, field("Pay the bills now from", paid, "Your bank account. Leave it empty to pay them later.")),
 										h("div", { class: "row" }, field("Wages expense", wages), needLiab && field("Payroll liabilities", liab, "Deductions and employer's share, until you remit them.")),
 										needEmp && h("div", { class: "row" }, field("Employer payroll cost (expense)", emp)),
 									),
 									"Post pay run",
 									async () => {
-										await send("POST", `/pay-runs/${id}/post`, { paid_from_account: paid.value, wages_expense_account: wages.value, ...(needLiab ? { payroll_liabilities_account: liab.value } : {}), ...(needEmp ? { employer_cost_account: emp.value } : {}) });
+										const r = await send("POST", `/pay-runs/${id}/post`, { ...(paid.value ? { paid_from_account: paid.value } : {}), wages_expense_account: wages.value, ...(needLiab ? { payroll_liabilities_account: liab.value } : {}), ...(needEmp ? { employer_cost_account: emp.value } : {}) });
 										await Promise.all([showRun(id), refreshSummary()]);
-										say(`Pay run ${id} posted.`);
+										say(r.pay_error ?? `Pay run ${id} posted.`, Boolean(r.pay_error));
 									},
 								);
 							},
 						},
 						"Post pay run…",
 					),
-				canEdit() && run.status === "posted" && h("button", { class: "danger", onclick: act(async () => confirm(`Reverse pay run ${id}? Its journal entry is reversed and its hours go back to unpaid.`) && (await send("POST", `/pay-runs/${id}/reverse`), await showRun(id), await refreshSummary())) }, "Reverse pay run"),
+				canEdit() && run.status === "posted" && Number(run.left_cents) > 0 &&
+					h(
+						"button",
+						{
+							onclick: () => {
+								const from = accountSelect({ types: ["asset", "liability"], banksFirst: true, selected: run.paid_from_account ?? undefined, defaults: { name: "Chequing", type: "asset" } });
+								const date = h("input", { type: "date", required: true, value: today() });
+								const open = run.bills.filter((b) => b.status !== "void" && Number(b.left_cents) > 0);
+								dialog(
+									`Pay pay run ${run.id}`,
+									h(
+										"div",
+										{},
+										h("p", {}, `Pays what is left on ${open.length} ${open.length === 1 ? "bill" : "bills"}: ${moneyC(run.left_cents)}.`),
+										h("div", { class: "row" }, field("Paid from", from), field("Date", date)),
+									),
+									"Pay",
+									async () => {
+										await send("POST", `/pay-runs/${id}/pay`, { account_code: from.value, entry_date: date.value });
+										await Promise.all([showRun(id), refreshSummary()]);
+										say(`Pay run ${id} paid.`);
+									},
+								);
+							},
+						},
+						"Pay…",
+					),
+				canEdit() && run.status === "posted" && h("button", { class: "danger", onclick: act(async () => confirm(`Reverse pay run ${id}? Its entries are reversed, its bills voided (with payments made here reversed) and its hours go back to unpaid.`) && (await send("POST", `/pay-runs/${id}/reverse`), await showRun(id), await refreshSummary())) }, "Reverse pay run"),
 			),
 		);
 	}

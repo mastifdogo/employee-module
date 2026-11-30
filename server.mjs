@@ -736,12 +736,85 @@ export default async function register(ctx) {
 			FROM ${S}.pay_run_lines WHERE pay_run_id = $1 ORDER BY lower(employee_name)`,
 			[id],
 		);
-		return { ...rows[0], lines: lines.rows };
+		const run = { ...rows[0], lines: lines.rows };
+		// Its bills (one per employee, for net pay) and what is left to pay on them, as Ledger has them.
+		run.bills = run.status === "draft" ? [] : (await runBills(id)).map(billView);
+		run.left_cents = run.bills.filter((b) => b.status !== "void").reduce((a, b) => a + BigInt(b.left_cents), 0n);
+		return run;
+	}
+
+	// ---- a pay run's bills (Ledger 0.39.0) ---------------------------------------
+	// Posting a pay run enters a bill in Ledger for each employee's net pay (the employee is the
+	// vendor; the bill's line clears the Wages payable clearing account). They are paid from Ledger's
+	// Bills page, or all at once with "Pay" in the pay run. Their number is PAYRUN-<id>.
+	const billNumber = (id) => `PAYRUN-${id}`;
+	const billView = (b) => ({ id: b.id, vendor: b.vendor, number: b.number, bill_date: b.bill_date, due_date: b.due_date, total_cents: b.total_cents, paid_cents: b.paid_cents, left_cents: b.left_cents, status: b.status, overdue: b.overdue, entry_id: b.entry_id, href: b.href });
+	/** Every bill this module entered for pay runs, by number (one look at Ledger's bills). */
+	async function billsByNumber() {
+		const out = new Map();
+		if (!ctx.bills) return out;
+		for (const b of await ctx.bills.list({ q: "PAYRUN-", limit: 1000 }))
+			if (b.module_id === ctx.id && /^PAYRUN-\d+$/.test(b.number ?? "")) out.set(b.number, [...(out.get(b.number) ?? []), b]);
+		return out;
+	}
+	/** The bills of one pay run (void ones too), whatever happened to them in Ledger since. */
+	async function runBills(id) {
+		if (!ctx.bills) return [];
+		const number = billNumber(id);
+		return (await ctx.bills.list({ q: number, limit: 1000 })).filter((b) => b.module_id === ctx.id && b.number === number);
+	}
+	/** Voids a pay run's bills that aren't void yet. A bill with payments counting is refused (409) by Ledger. */
+	async function voidRunBills(id, reason, user, only = null) {
+		for (const b of await runBills(id)) {
+			if (b.status === "void" || (only && !only.includes(b.id))) continue;
+			try {
+				await ctx.bills.void(b.id, { reason }, user);
+			} catch (e) {
+				const now = await ctx.bills.get(b.id).catch(() => null);
+				if (!now || now.status !== "void") throw e; // voided by someone else in between: done
+			}
+		}
+	}
+	/** The employee's entry in Ledger's entity list, as a vendor (made, or given the role, when needed). */
+	async function employeeVendor(employeeId, name) {
+		const { rows } = await q(`SELECT vendor_entity_id FROM ${S}.employees WHERE id = $1`, [employeeId]);
+		const known = rows[0]?.vendor_entity_id ?? null;
+		if (known !== null) {
+			const e = await ctx.entities.get(Number(known)).catch(() => null);
+			if (e && e.is_vendor && e.is_active) return e.id;
+			if (e && !e.is_active) throw bad(`${e.name} is inactive in Ledger's customers and vendors: make them active to pay them.`);
+		}
+		const e = await ctx.entities.ensure(name, "vendor");
+		if (!e.is_active) throw bad(`${e.name} is inactive in Ledger's customers and vendors: make them active to pay them.`);
+		await q(`UPDATE ${S}.employees SET vendor_entity_id = $2 WHERE id = $1`, [employeeId, e.id]);
+		return e.id;
+	}
+	/**
+	 * Pays what is left on a pay run's open bills from a bank or card account, each in full, and
+	 * remembers the payments (so reversing the run reverses them). → the bills paid.
+	 */
+	async function payRunBills(id, accountCode, date, user, only = null) {
+		const paid = [];
+		for (const b of await runBills(id)) {
+			if (b.status === "void" || BigInt(b.left_cents) <= 0n || (only && !only.includes(b.id))) continue;
+			const before = new Set((await ctx.bills.get(b.id)).payments.map((p) => p.entry_id));
+			const after = await ctx.bills.pay(b.id, { account_code: accountCode, entry_date: date, amount_cents: b.left_cents, reference: billNumber(id), description: `Net pay · ${b.vendor?.name ?? ""} · pay run ${id}`.slice(0, 500) }, user);
+			const p = after.payments.find((x) => !before.has(x.entry_id));
+			if (p) await q(`INSERT INTO ${S}.pay_run_payments (pay_run_id, bill_id, payment_entry_id, amount_cents, paid_by) VALUES ($1, $2, $3, $4, $5)`, [id, b.id, p.entry_id, b.left_cents, user?.username ?? ""]);
+			paid.push(b.id);
+		}
+		return paid;
 	}
 
 	ctx.route("GET", "/pay-runs", async (req) => {
 		if (canWrite(req)) await settlePayRuns(req.user);
 		const { rows } = await q(`SELECT ${RUN}, ${RUN_TOTALS} FROM ${S}.pay_runs r ORDER BY r.id DESC LIMIT 200`);
+		const bills = await billsByNumber().catch(() => new Map());
+		for (const r of rows) {
+			const mine = (bills.get(billNumber(r.id)) ?? []).filter((b) => b.status !== "void");
+			r.bills = mine.length;
+			r.left_cents = mine.reduce((a, b) => a + BigInt(b.left_cents), 0n);
+		}
 		return { data: rows };
 	});
 
@@ -771,6 +844,7 @@ export default async function register(ctx) {
 	/** Reverses everything a posting that wasn't finished left in the books for a pay run: its own entry (if it got that far) and its cost entries. */
 	async function undoPayRunEntries(id, user) {
 		const description = `Reversal: pay run ${id} (not posted)`;
+		await voidRunBills(id, "pay run not posted", user);
 		for (const l of await ctx.ledger.linkedEntries(`payrun:${id}`)) if (!l.reversed) await reverseEntryOf(l.entry_id, description, user);
 		await reverseCosts(id, description, user);
 	}
@@ -932,8 +1006,10 @@ export default async function register(ctx) {
 		const b = body(req);
 		const run = await getRun(id);
 		if (run.status !== "draft") throw new ctx.HttpError(409, `This pay run is ${run.status}, not a draft.`);
+		if (!ctx.bills) throw new ctx.HttpError(409, "Posting a pay run enters bills for net pay, which needs Ledger 0.39.0 or later: update Ledger.");
 		const settings = await ctx.settings.get();
-		const paidFrom = account(b.paid_from_account, "account the pay comes from");
+		// Paying at once is optional: the bills can be paid later, from Ledger's Bills page or the pay run.
+		const paidFrom = b.paid_from_account === undefined || b.paid_from_account === null || b.paid_from_account === "" ? null : account(b.paid_from_account, "account the pay comes from");
 		const wanted = { wages_expense_account: "wages expense account" };
 		const withheld = run.deductions_cents + run.employer_cost_cents;
 		if (withheld > 0n) wanted.payroll_liabilities_account = "payroll liabilities account";
@@ -946,11 +1022,15 @@ export default async function register(ctx) {
 		if (claimed.rows.length === 0) throw new ctx.HttpError(409, "Someone else is posting this pay run.");
 		const claim = claimed.rows[0].claim;
 		// The costs, one entry per project (tagged with its customer and the project), go to the Wages payable
-		// clearing account; the pay run's own entry clears it to payroll liabilities and the account pay comes from.
+		// clearing account; the pay run's own entry clears what was withheld to payroll liabilities, and a bill
+		// for each employee's net pay (the employee is the vendor) clears the rest.
 		const posted = [];
-		let entry;
+		const bills = [];
+		let entry = null;
 		/** Reverses what this posting put in the books; one that can't be reversed is logged, the rest still are. */
 		const undoPosting = async (ids) => {
+			if (bills.length)
+				await voidRunBills(id, "pay run not posted", req.user, bills).catch((e) => ctx.log.error("could not void a bill of a pay run that wasn't posted", { pay_run: String(id), error: String(e?.message ?? e) }));
 			for (const p of ids)
 				await reverseEntryOf(p, `Reversal: pay run ${id} (not posted)`, req.user).catch((e) => ctx.log.error("could not reverse an entry of a pay run that wasn't posted", { pay_run: String(id), entry: String(p), error: String(e?.message ?? e) }));
 		};
@@ -980,19 +1060,38 @@ export default async function register(ctx) {
 				if (customerId !== null) await tagSafely(cost.id, "customer", { entity_id: Number(customerId) }, req.user);
 				if (g.project) await tagSafely(cost.id, "project", { note: g.project.name.slice(0, 200) }, req.user);
 			}
-			const lines = [{ account_code: wages, debit_cents: run.gross_cents + run.employer_cost_cents, memo: "Gross pay and employer's share" }];
-			if (withheld > 0n) lines.push({ account_code: acc.payroll_liabilities_account, credit_cents: withheld, memo: "Withheld from pay and employer's share, to remit" });
-			if (run.net_cents > 0n) lines.push({ account_code: paidFrom, credit_cents: run.net_cents, memo: "Net pay" });
-			entry = await ctx.ledger.createJournalEntry(
-				{
-					entry_date: run.pay_date,
-					description: `Payroll ${run.period_start} to ${run.period_end} (${run.employees} ${run.employees === 1 ? "employee" : "employees"})`,
-					reference: `PAYRUN-${id}`,
-					lines,
-					links: [{ ref: `payrun:${id}`, label: `Pay run ${id} · ${run.period_start} to ${run.period_end}`, href: `/apps/employees?payrun=${id}` }],
-				},
-				req.user,
-			);
+			if (withheld > 0n)
+				entry = await ctx.ledger.createJournalEntry(
+					{
+						entry_date: run.pay_date,
+						description: `Payroll ${run.period_start} to ${run.period_end} (${run.employees} ${run.employees === 1 ? "employee" : "employees"}): withheld and employer's share`,
+						reference: `PAYRUN-${id}`,
+						lines: [
+							{ account_code: wages, debit_cents: withheld, memo: "Withheld from pay and employer's share" },
+							{ account_code: acc.payroll_liabilities_account, credit_cents: withheld, memo: "Withheld from pay and employer's share, to remit" },
+						],
+						links: [{ ref: `payrun:${id}`, label: `Pay run ${id} · ${run.period_start} to ${run.period_end}`, href: `/apps/employees?payrun=${id}` }],
+					},
+					req.user,
+				);
+			for (const l of run.lines) {
+				if (BigInt(l.net_cents) <= 0n) continue;
+				const vendor = await employeeVendor(l.employee_id, l.employee_name);
+				const bill = await ctx.bills.create(
+					{
+						entity_id: vendor,
+						bill_date: run.pay_date,
+						due_date: run.pay_date,
+						number: billNumber(id),
+						currency: run.currency,
+						description: `Net pay ${run.period_start} to ${run.period_end} · ${l.employee_name}`.slice(0, 500),
+						memo: `Pay run ${id} in Employees`,
+						lines: [{ account_code: wages, amount_cents: l.net_cents, memo: `Net pay · ${l.employee_name}`.slice(0, 500) }],
+					},
+					req.user,
+				);
+				bills.push(bill.id);
+			}
 		} catch (e) {
 			await undoPosting(posted);
 			await q(`UPDATE ${S}.pay_runs SET status = 'draft', posting_at = NULL WHERE id = $1 AND status = 'posting' AND posting_at = $2::timestamptz`, [id, claim]);
@@ -1004,16 +1103,48 @@ export default async function register(ctx) {
 		const done = await q(
 			`UPDATE ${S}.pay_runs SET status = 'posted', journal_entry_id = $2, paid_from_account = $3, posted_by = $4, posted_at = now()
 			WHERE id = $1 AND status = 'posting' AND posting_at = $5::timestamptz`,
-			[id, entry.id, paidFrom, req.user.username, claim],
+			[id, entry?.id ?? null, paidFrom, req.user.username, claim],
 		);
 		if (done.rowCount === 0) {
-			await undoPosting([...posted, entry.id]);
+			await undoPosting(entry ? [...posted, entry.id] : posted);
 			throw new ctx.HttpError(409, "Posting this pay run took too long and was given up on: nothing of it is left in the books. Post it again.");
 		}
-		await linkRunEntries(id, entry.id, posted, req.user);
+		if (entry) await linkRunEntries(id, entry.id, posted, req.user);
+		else await q(`UPDATE ${S}.pay_runs SET entries_linked = true WHERE id = $1`, [id]);
 		// Its hours are now paid: say so in timesheet.io.
 		await q(`UPDATE ${S}.time_entries SET push_status = 'pending', push_error = '', updated_at = now() WHERE pay_run_id = $1`, [id]);
 		pushSoon(req);
+		// Paid at once when an account was chosen. The pay run is posted either way: a payment that fails
+		// is said, and the bills can be paid again from the pay run or Ledger's Bills page.
+		let payError = null;
+		if (paidFrom !== null) {
+			try {
+				await payRunBills(id, paidFrom, run.pay_date, req.user);
+			} catch (e) {
+				payError = `Posted, but the bills couldn't be paid: ${String(e?.message ?? e)}`;
+			}
+		}
+		const out = await getRun(id);
+		return payError ? { ...out, pay_error: payError } : out;
+	});
+
+	ctx.route("POST", "/pay-runs/:id/pay", async (req) => {
+		const id = paramId(req, "pay run");
+		const b = body(req);
+		const run = await getRun(id);
+		if (run.status !== "posted") throw new ctx.HttpError(409, `This pay run is ${run.status}, not posted.`);
+		const from = account(b.account_code, "account the pay comes from");
+		const date = b.entry_date === undefined ? run.pay_date : reqDate(b.entry_date, "payment date");
+		let only = null;
+		if (b.bill_ids !== undefined) {
+			if (!Array.isArray(b.bill_ids) || b.bill_ids.length === 0) throw bad("bill_ids must list the bills to pay");
+			only = b.bill_ids.map((v) => Number(idOf(v, "bill_ids")));
+			const mine = new Set(run.bills.map((x) => x.id));
+			if (!only.every((x) => mine.has(x))) throw bad("One of the bills isn't this pay run's.");
+		}
+		if (!run.bills.some((x) => x.status !== "void" && BigInt(x.left_cents) > 0n && (!only || only.includes(x.id)))) throw new ctx.HttpError(409, "Nothing is left to pay on this pay run's bills.");
+		await payRunBills(id, from, date, req.user, only);
+		if (!run.paid_from_account) await q(`UPDATE ${S}.pay_runs SET paid_from_account = $2 WHERE id = $1 AND paid_from_account IS NULL`, [id, from]);
 		return getRun(id);
 	});
 
@@ -1036,6 +1167,20 @@ export default async function register(ctx) {
 		const id = paramId(req, "pay run");
 		const run = await getRun(id);
 		if (run.status !== "posted") throw new ctx.HttpError(409, `This pay run is ${run.status}, not posted.`);
+		// Its bills are voided. Payments made from here are reversed first; one made elsewhere (Ledger's
+		// Bills page, a bank match) has to be taken off there first: nothing is changed until it is.
+		const ours = new Set((await q(`SELECT payment_entry_id FROM ${S}.pay_run_payments WHERE pay_run_id = $1`, [id])).rows.map((r) => String(r.payment_entry_id)));
+		const toReverse = [];
+		for (const bill of run.bills) {
+			if (bill.status === "void" || BigInt(bill.paid_cents) === 0n) continue;
+			for (const p of (await ctx.bills.get(bill.id)).payments.filter((x) => x.counted)) {
+				if (!ours.has(String(p.entry_id)))
+					throw new ctx.HttpError(409, `${bill.vendor?.name ?? "A"}'s bill has a payment made in Ledger (entry ${p.entry_id}, ${p.entry_date}). Take it off the bill or reverse it there, then reverse the pay run.`);
+				toReverse.push(p.entry_id);
+			}
+		}
+		for (const p of toReverse) await reverseEntryOf(p, `Reversal: net pay of pay run ${id}`, req.user);
+		await voidRunBills(id, `pay run ${id} reversed`, req.user);
 		await reverseEntryOf(run.journal_entry_id, `Reversal: pay run ${id}`, req.user);
 		await reverseCosts(id, `Reversal: pay run ${id}`, req.user);
 		await q(`UPDATE ${S}.pay_runs SET status = 'reversed', reversed_by = $2, reversed_at = now() WHERE id = $1`, [id, req.user.username]);

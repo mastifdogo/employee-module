@@ -3,7 +3,7 @@
 Track employee time, bill customers for billable hours and run payroll, with
 time pulled from [timesheet.io](https://timesheet.io) through its API.
 
-A module for [Ledger](https://github.com/mastifdogo/Bookeeping) (0.35.4 or
+A module for [Ledger](https://github.com/mastifdogo/Bookeeping) (0.39.0 or
 newer). Install it under **Settings → Modules** by entering this repository's
 `owner/name`.
 
@@ -35,15 +35,26 @@ newer). Install it under **Settings → Modules** by entering this repository's
   project, tagged with the **project** and its **customer** (hourly pay split
   by the hours on the run; salaries and hours without a project together),
   booked through the *Wages payable* clearing account, which the pay run's own
-  entry then clears:
+  entry and **a bill for each employee's net pay** then clear:
 
   | Entry | Debit | Credit |
   |---|---|---|
   | One per project | Wages expense (gross pay), Employer payroll cost (employer's share) | Wages payable (clearing) |
-  | The pay run's | Wages payable (clearing) | Payroll liabilities (deductions + employer's share), the account pay comes from (net pay) |
+  | The pay run's | Wages payable (clearing) | Payroll liabilities (deductions + employer's share) |
+  | A bill per employee (Ledger's Bills) | Wages payable (clearing) | The employee's own account under accounts payable (net pay) |
 
-  The pay run's page shows the cost by project before you post. A posted pay
-  run can be reversed: all its entries are, and its hours go back to unpaid.
+  **Net pay is a bill** (since 0.17.0): posting a pay run enters a bill in
+  Ledger for each employee (the employee is the vendor, added to Ledger's
+  customers and vendors the first time; number `PAYRUN-<run>`, due on the
+  pay date). Pay them at once by choosing an account when posting, later
+  with **Pay…** on the pay run (every bill still open, or by `bill_ids`), or
+  one by one, in part or in full, from Ledger's Bills page. The pay run
+  shows each bill, what is paid and what is left; Pay runs shows what is
+  left to pay. The page shows the cost by project before you post. A posted
+  pay run can be reversed: all its entries are, its bills are voided (the
+  payments made from the pay run are reversed first; one made in Ledger
+  must be taken off there first) and its hours go back to unpaid. Pay runs
+  posted before 0.17.0 keep their net pay in their own entry.
   If the server stops while a pay run is being posted, the next time a
   bookkeeper or admin opens Pay runs (2 minutes after the posting began, at
   the earliest) what it had put in the books is reversed and the run is a
