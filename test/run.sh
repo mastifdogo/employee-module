@@ -12,7 +12,9 @@ export TEST_DATABASE_URL TIMESHEET_API_URL="http://127.0.0.1:$MOCK_PORT"
 log=$(mktemp)
 node test/mock-timesheet.mjs "$MOCK_PORT" &
 mock=$!
-node "$LEDGER_DIR/.claude/skills/ledger-module/scripts/check-module.ts" . --serve "$LEDGER_PORT" >"$log" 2>&1 &
+checker="$LEDGER_DIR/tools/modules/check-module.ts"
+[ -f "$checker" ] || checker="$LEDGER_DIR/.claude/skills/ledger-module/scripts/check-module.ts" # Ledger before tools/modules
+node "$checker" . --serve "$LEDGER_PORT" >"$log" 2>&1 &
 ledger=$!
 # The checker's scratch database is named after its process: the flows that need a look inside
 # (pay runs posted while another request settles them) reach it with psql, and are skipped without it.
