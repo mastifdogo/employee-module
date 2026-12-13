@@ -552,7 +552,7 @@ const mtask = (id, project, title) => ({ id, user: "u-ana", member: { uid: "u-an
 await fetch(`${mock}/__tasks`, { method: "POST", body: JSON.stringify([...(await mockTasks()), mtask("x1", pDesign, "Design in timesheet.io"), mtask("x2", pMobile, "Mobile in timesheet.io")]) });
 const s9 = await settle();
 assert.equal(s9.projects, 1, s9.summary); // Mobile app is new; "design " is the Ledger project Design
-assert.match(s9.summary, /1 linked to Ledger projects/);
+assert.match(s9.summary, /1 linked to projects of the same name/);
 let ps = await projectsNow();
 const designNow = ps.find((p) => p.id === design.id);
 assert.deepEqual([designNow.name, designNow.timesheet_project_id, designNow.customer_entity_id], ["Design", "p-design", cust.id]); // keeps its own name and customer
@@ -593,6 +593,42 @@ const initechCo = await ok(m("POST", "/customers", { name: "Initech Inc" }), 201
 assert.equal((await ok(m("PATCH", `/projects/${i1.id}`, { customer_entity_id: initechCo.id }))).also_billed, 1);
 assert.equal((await projectsNow()).find((p) => p.id === i2.id).customer_entity_id, initechCo.id);
 step("timesheet.io projects linked to Ledger projects (by name or by hand) and to customers");
+
+// Ledger's shared projects (Ledger 0.46.0): only where this Ledger has them
+if ((await ok(m("GET", "/summary"))).shared_projects) {
+	const lps = async () => (await ok(call("GET", "/api/v1/projects?status=all"))).data;
+	assert.equal((await ok(m("GET", "/ledger-projects"))).available, true);
+	// Projects added here went to Ledger's Projects too
+	assert.ok((await lps()).some((x) => x.name === "Audit" && x.entity_id === cust.id && x.module_id === "employees"));
+	const kept = await ok(m("POST", "/projects", { name: "Scratch", local_only: true }), 201);
+	assert.equal(kept.ledger_project_id, null);
+	// A timesheet.io project with the name of one in Ledger's Projects stands for it
+	const rollout = await ok(call("POST", "/api/v1/projects", { name: "Rollout", entity_id: acme.id, code: "J-7" }), 201);
+	await fetch(`${mock}/__tasks`, { method: "POST", body: JSON.stringify([...(await mockTasks()), mtask("x5", { id: "p-roll", title: "rollout", employer: "", salary: "90.00" }, "Roll")]) });
+	await settle();
+	let roll = (await projectsNow()).find((x) => x.timesheet_project_id === "p-roll");
+	assert.deepEqual([roll.name, roll.customer_entity_id, roll.ledger_project_id, roll.ledger_project.code, roll.bill_rate_cents], ["Rollout", acme.id, rollout.id, "J-7", 9000]);
+	// Changed in Ledger: followed here
+	await ok(call("PATCH", `/api/v1/projects/${rollout.id}`, { name: "Rollout 2027", entity_id: cust.id }));
+	await until("the project follows Ledger", async () => (await projectsNow()).find((x) => x.id === roll.id).customer_entity_id === cust.id);
+	assert.equal((await projectsNow()).find((x) => x.id === roll.id).name, "Rollout 2027");
+	// Changed here: changed in Ledger, for every module
+	await ok(m("PATCH", `/projects/${roll.id}`, { name: "Rollout B", customer_entity_id: acme.id, bill_rate_cents: 9500 }));
+	const lr = (await lps()).find((x) => x.id === rollout.id);
+	assert.deepEqual([lr.name, lr.entity_id], ["Rollout B", acme.id]);
+	// Unlinked and linked again; a Ledger project that isn't there is refused
+	assert.equal((await ok(m("POST", `/projects/${roll.id}/ledger-project`, { ledger_project_id: null }))).ledger_project_id, null);
+	await ok(m("POST", `/projects/${roll.id}/ledger-project`, { ledger_project_id: 999999 }), 422);
+	assert.equal((await ok(m("POST", `/projects/${roll.id}/ledger-project`, { ledger_project_id: rollout.id }))).ledger_project_id, rollout.id);
+	// Everything else is moved to Ledger's Projects when a person asks
+	const before = (await projectsNow()).filter((x) => x.ledger_project_id === null).length;
+	assert.ok(before >= 2);
+	const moved = await ok(m("POST", "/projects/to-ledger", {}));
+	assert.deepEqual([moved.added, moved.failed], [before, []]);
+	assert.equal((await projectsNow()).filter((x) => x.ledger_project_id === null).length, 0);
+	assert.ok((await lps()).some((x) => x.name === "Scratch" && x.entity_id === null));
+	step("Ledger's shared projects: linked by name, followed both ways, everything moved there on request");
+}
 
 const sum = await ok(m("GET", "/summary"));
 assert.equal(sum.accounts.wages_expense_account, "5200");

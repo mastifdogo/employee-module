@@ -69,6 +69,28 @@ newer). Install it under **Settings → Modules** by entering this repository's
 start as a percentage you set on each employee and are yours to correct on
 every pay run. Use your payroll provider's or tax authority's figures.
 
+## Ledger's Projects (0.19.0, Ledger 0.46.0)
+
+On a Ledger with shared projects (its Projects page, `ctx.projects`), a
+project here can stand for a project in Ledger's list, which every module
+shares (Sales bills it, this module logs hours to it):
+
+- **Edit → Project in Ledger** links a project here (a timesheet.io project
+  or one made by hand) to one in Ledger's Projects, adds it there, or keeps
+  it in this module only. Several timesheet.io projects can stand for the
+  same Ledger project.
+- A linked project takes its **name and customer from Ledger**: changing them
+  here changes them in Ledger's Projects, and a change made there (or in
+  another module) is followed here; billable hours are posted again with the
+  new customer. Billing rate, Active and the timesheet.io link stay here.
+- A new project added here goes to Ledger's Projects too (unless kept in this
+  module only), and a new timesheet.io project with the name of one in
+  Ledger's Projects is linked to it on the next sync.
+- **Add N to Ledger's Projects** (People tab) moves the projects that aren't
+  linked yet there, when you press it.
+
+On an older Ledger all of this is off and projects are the module's own.
+
 ## Root mode
 
 In Ledger's root mode (Ledger ≥ 0.21.1, admins only) the page shows red

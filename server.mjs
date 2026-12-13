@@ -163,7 +163,7 @@ export default async function register(ctx) {
 		return ctx.response(201, { id: c.id, name: c.name });
 	});
 
-	const PROJ = `id, name, customer_entity_id, bill_rate_cents, timesheet_project_id, timesheet_project_name, timesheet_client_name, is_active, created_at`;
+	const PROJ = `id, name, customer_entity_id, bill_rate_cents, timesheet_project_id, timesheet_project_name, timesheet_client_name, ledger_project_id, is_active, created_at`;
 
 	async function projectFields(b, partial) {
 		const f = {};
@@ -177,11 +177,135 @@ export default async function register(ctx) {
 	ctx.route("GET", "/projects", async () => {
 		const [{ rows }, names] = await Promise.all([q(`SELECT ${PROJ} FROM ${S}.projects ORDER BY is_active DESC, lower(name), id`), customerNames()]);
 		// A customer id that a restore left pointing nowhere shows as no customer.
-		return { data: rows.map((p) => ({ ...p, customer_name: names.get(String(p.customer_entity_id))?.name ?? null })) };
+		const shared = new Map((ctx.projects && rows.some((p) => p.ledger_project_id !== null) ? await ctx.projects.list({ status: "all" }) : []).map((lp) => [String(lp.id), lp]));
+		return {
+			data: rows.map((p) => {
+				const lp = p.ledger_project_id === null ? null : shared.get(String(p.ledger_project_id));
+				return {
+					...p,
+					customer_name: names.get(String(p.customer_entity_id))?.name ?? null,
+					// The Ledger project it stands for; { missing: true } when a restore or root mode left it pointing nowhere.
+					ledger_project: p.ledger_project_id === null ? null : lp ? { id: lp.id, name: lp.name, code: lp.code, status: lp.status } : { id: p.ledger_project_id, missing: true },
+				};
+			}),
+		};
 	});
 
+	// ---- Ledger's shared projects (Ledger 0.46.0) -------------------------------------------------
+	// A project here can stand for one in Ledger's Projects list (ctx.projects), which every module
+	// shares: its name and customer are then Ledger's, edited there or through this module, and copied
+	// here so posting and filtering keep working. Its billing rate, active flag and timesheet.io link stay
+	// here. On an older Ledger (no ctx.projects) all of this is off and projects are this module's own.
+	const sharedProjects = () => Boolean(ctx.projects);
+	const needShared = () => {
+		if (!ctx.projects) throw new ctx.HttpError(409, "This Ledger has no shared projects yet: update Ledger to 0.46.0 or later.");
+	};
+
+	/** Copies the name and customer of Ledger projects onto the projects here that stand for them; their billable hours are posted again when either changed. */
+	async function followLedgerProjects(ledgerProjectIds = null, req = null) {
+		if (!ctx.projects) return 0;
+		const { rows } = await q(
+			`SELECT id, name, customer_entity_id, ledger_project_id FROM ${S}.projects WHERE ledger_project_id IS NOT NULL AND ($1::bigint[] IS NULL OR ledger_project_id = ANY($1::bigint[]))`,
+			[ledgerProjectIds],
+		);
+		const changed = [];
+		const cache = new Map();
+		for (const r of rows) {
+			const key = String(r.ledger_project_id);
+			if (!cache.has(key)) cache.set(key, await ctx.projects.get(Number(r.ledger_project_id)).catch(() => null));
+			const lp = cache.get(key);
+			if (!lp) continue; // gone for now (a restore, root mode): keep what was copied
+			const customer = lp.entity_id === null ? null : String(lp.entity_id);
+			const name = lp.name.slice(0, 200);
+			if (r.name === name && (r.customer_entity_id === null ? null : String(r.customer_entity_id)) === customer) continue;
+			await q(`UPDATE ${S}.projects SET name = $2, customer_entity_id = $3 WHERE id = $1`, [r.id, name, customer]);
+			changed.push(r.id);
+		}
+		if (changed.length) {
+			await q(`UPDATE ${S}.time_entries t SET clearing_status = 'pending' WHERE t.project_id = ANY($1::bigint[]) AND t.billable AND ${UNBILLED}`, [changed]);
+			if (req) await clearingFor(req);
+			else await clearingInBackground();
+			await refreshTodos();
+		}
+		return changed.length;
+	}
+
+	/** The project here stands for the Ledger project from now on (null: for none, it keeps the name and customer it has). */
+	async function linkLedgerProject(id, ledgerProjectId, req) {
+		const { rowCount } = await q(`UPDATE ${S}.projects SET ledger_project_id = $2 WHERE id = $1`, [id, ledgerProjectId]);
+		if (!rowCount) throw new ctx.HttpError(404, "no such project");
+		if (ledgerProjectId !== null) await followLedgerProjects([ledgerProjectId], req);
+		await refreshTodos();
+	}
+
+	/** Puts a project here in Ledger's Projects (or finds the one there of that name and customer) and links them. → the Ledger project. */
+	async function addToLedger(p, req) {
+		const customer = p.customer_entity_id === null ? null : await ctx.entities.get(Number(p.customer_entity_id)).catch(() => null);
+		const entityId = customer?.is_customer && customer.is_active !== false ? Number(customer.id) : null;
+		const lp = await ctx.projects.ensure(p.name, entityId);
+		await linkLedgerProject(p.id, lp.id, req);
+		return lp;
+	}
+
+	ctx.route("GET", "/ledger-projects", async () => {
+		if (!ctx.projects) return { available: false, data: [] };
+		return { available: true, data: (await ctx.projects.list({ status: "all" })).map((lp) => ({ id: lp.id, name: lp.name, code: lp.code, status: lp.status, entity_id: lp.entity_id, customer_name: lp.customer?.name ?? null })) };
+	});
+
+	// Links a project here to a Ledger project: { ledger_project_id } (a Ledger project's id; null: none; "new": put this one in Ledger's Projects).
+	ctx.route("POST", "/projects/:id/ledger-project", async (req) => {
+		needShared();
+		const id = paramId(req, "project");
+		const { rows } = await q(`SELECT ${PROJ} FROM ${S}.projects WHERE id = $1`, [id]);
+		if (!rows.length) throw new ctx.HttpError(404, "no such project");
+		const b = body(req).ledger_project_id;
+		if (b === "new") await addToLedger(rows[0], req);
+		else if (b === null) await linkLedgerProject(id, null, req);
+		else {
+			const lp = await ctx.projects.get(idOf(b, "Ledger project")).catch(() => null);
+			if (!lp) throw bad("That project isn't in Ledger's Projects any more. Choose another.");
+			await linkLedgerProject(id, lp.id, req);
+		}
+		return (await q(`SELECT ${PROJ} FROM ${S}.projects WHERE id = $1`, [id])).rows[0];
+	});
+
+	// Moves the management of the projects here that aren't in Ledger's Projects yet there (a person asks
+	// for it): each is added to Ledger's list (or matched to the one there of the same name and customer).
+	ctx.route("POST", "/projects/to-ledger", async (req) => {
+		needShared();
+		const { rows } = await q(`SELECT ${PROJ} FROM ${S}.projects WHERE ledger_project_id IS NULL ORDER BY id`);
+		let added = 0;
+		const failed = [];
+		for (const p of rows) {
+			try {
+				await addToLedger(p, req);
+				added++;
+			} catch (e) {
+				failed.push(`${p.name}: ${e?.message ?? e}`);
+			}
+		}
+		return { added, failed };
+	});
+
+	if (ctx.projects)
+		ctx.projects.onChange(async (c) => {
+			if (c.module_id === ctx.id) return; // the module's own changes are copied where it makes them
+			await followLedgerProjects([c.project_id]).catch((e) => ctx.log.warn("could not follow a project change", { project: c.project_id, error: String(e?.message ?? e) }));
+		});
+
 	ctx.route("POST", "/projects", async (req) => {
-		const f = await projectFields(body(req), false);
+		const b = body(req);
+		const f = await projectFields(b, false);
+		// With Ledger's shared projects a new project goes to Ledger's Projects too (or stands for the one
+		// chosen there, ledger_project_id), so every module sees it. local_only: true keeps it here only.
+		if (ctx.projects && b.local_only !== true) {
+			let lp;
+			if (b.ledger_project_id !== undefined && b.ledger_project_id !== null) {
+				lp = await ctx.projects.get(idOf(b.ledger_project_id, "Ledger project")).catch(() => null);
+				if (!lp) throw bad("That project isn't in Ledger's Projects any more. Choose another.");
+			} else lp = await ctx.projects.ensure(f.name, f.customer_entity_id ?? null);
+			Object.assign(f, { name: lp.name.slice(0, 200), customer_entity_id: lp.entity_id, ledger_project_id: lp.id });
+		}
 		const keys = Object.keys(f);
 		const { rows } = await q(
 			`INSERT INTO ${S}.projects (${keys.join(", ")}, created_by) VALUES (${keys.map((_, i) => `$${i + 1}`).join(", ")}, $${keys.length + 1}) RETURNING ${PROJ}`,
@@ -193,13 +317,29 @@ export default async function register(ctx) {
 	ctx.route("PATCH", "/projects/:id", async (req) => {
 		const id = paramId(req, "project");
 		const f = await projectFields(body(req), true);
-		const keys = Object.keys(f);
+		let keys = Object.keys(f);
 		if (keys.length === 0) throw bad("nothing to change");
+		// A project that stands for one in Ledger's Projects: its name and customer are changed there.
+		const linked = (await q(`SELECT ledger_project_id FROM ${S}.projects WHERE id = $1`, [id])).rows[0]?.ledger_project_id ?? null;
+		if (linked !== null && ctx.projects && (f.name !== undefined || f.customer_entity_id !== undefined)) {
+			const change = {};
+			if (f.name !== undefined) change.name = f.name;
+			if (f.customer_entity_id !== undefined) change.entity_id = f.customer_entity_id === null ? null : Number(f.customer_entity_id);
+			const lp = await ctx.projects.update(Number(linked), change).catch((e) => {
+				throw e?.status === 404 ? bad("Its project isn't in Ledger's Projects any more: link it to another, or to none.") : e;
+			});
+			f.name = lp.name.slice(0, 200);
+			f.customer_entity_id = lp.entity_id;
+			// Other projects here that stand for the same Ledger project follow.
+			await q(`UPDATE ${S}.projects SET name = $2, customer_entity_id = $3 WHERE ledger_project_id = $1 AND id <> $4`, [linked, f.name, f.customer_entity_id, id]);
+			await q(`UPDATE ${S}.time_entries t SET clearing_status = 'pending' FROM ${S}.projects p WHERE p.id = t.project_id AND p.ledger_project_id = $1 AND t.billable AND ${UNBILLED}`, [linked]);
+			keys = Object.keys(f);
+		}
 		const { rows } = await q(`UPDATE ${S}.projects SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1 RETURNING ${PROJ}`, [id, ...keys.map((k) => f[k])]);
 		if (rows.length === 0) throw new ctx.HttpError(404, "no such project");
 		// A customer chosen for a timesheet.io client's project goes to that client's other projects that have none yet.
 		const also = f.customer_entity_id && rows[0].timesheet_client_name
-			? (await q(`UPDATE ${S}.projects SET customer_entity_id = $2 WHERE id <> $1 AND customer_entity_id IS NULL AND timesheet_client_name = $3 RETURNING id`, [id, f.customer_entity_id, rows[0].timesheet_client_name])).rows.map((r) => r.id)
+			? (await q(`UPDATE ${S}.projects SET customer_entity_id = $2 WHERE id <> $1 AND customer_entity_id IS NULL AND ledger_project_id IS NULL AND timesheet_client_name = $3 RETURNING id`, [id, f.customer_entity_id, rows[0].timesheet_client_name])).rows.map((r) => r.id)
 			: [];
 		if (f.customer_entity_id !== undefined || f.bill_rate_cents !== undefined || f.name !== undefined) {
 			await q(`UPDATE ${S}.time_entries t SET clearing_status = 'pending' WHERE t.project_id = ANY($1::bigint[]) AND t.billable AND ${UNBILLED}`, [[id, ...also]]);
@@ -232,6 +372,7 @@ export default async function register(ctx) {
 			gone AS (DELETE FROM ${S}.projects WHERE id = $1 AND timesheet_project_id IS NOT NULL RETURNING *)
 			UPDATE ${S}.projects p SET timesheet_project_id = g.timesheet_project_id, timesheet_project_name = g.timesheet_project_name, timesheet_client_name = g.timesheet_client_name,
 				customer_entity_id = COALESCE(p.customer_entity_id, g.customer_entity_id), bill_rate_cents = COALESCE(p.bill_rate_cents, g.bill_rate_cents),
+				ledger_project_id = COALESCE(p.ledger_project_id, g.ledger_project_id),
 				is_active = p.is_active OR g.is_active
 			FROM gone g WHERE p.id = $2 AND p.timesheet_project_id IS NULL
 			RETURNING ${PROJ.split(", ").map((c) => `p.${c}`).join(", ")}, (SELECT count(*)::int FROM moved) AS moved`,
@@ -443,6 +584,11 @@ export default async function register(ctx) {
 		} catch (e) {
 			ctx.log.warn("could not update the clearing account", { error: String(e?.message ?? e) });
 		}
+	}
+	/** The same, for a change no request made (a project changed in Ledger): in the current organization's books. */
+	async function clearingInBackground() {
+		const org = await ctx.orgs.current().catch(() => null);
+		await serial(org?.id ?? 1, () => postClearing()).catch((e) => ctx.log.warn("could not update the clearing account", { error: String(e?.message ?? e) }));
 	}
 	const tagSafely = (entryId, tag, opts, user) => (ctx.tags ? ctx.tags.set(entryId, tag, opts, user).catch((e) => tagWarn(`tag "${tag}" on`, entryId, e)) : null);
 	/** Reverses a time entry's clearing transaction (if it still stands) and takes its tags off. */
@@ -1418,6 +1564,8 @@ export default async function register(ctx) {
 			for (const r of (await q(`SELECT id, name, timesheet_project_id, timesheet_project_name, timesheet_client_name FROM ${S}.projects WHERE timesheet_project_id IS NOT NULL`)).rows) projects.set(r.timesheet_project_id, r);
 
 			const n = { added: 0, updated: 0, removed: 0, kept: 0, skipped: 0, employees: 0, projects: 0, linked: 0 };
+			// Ledger's shared projects (Ledger 0.46.0), read once, for matching new timesheet.io projects by name.
+			const ledgerProjects = ctx.projects ? await ctx.projects.list().catch(() => null) : null;
 			const seen = new Set();
 			// Ledger wins: send Ledger's version back on the push after the pull.
 			const keep = async (have) => {
@@ -1499,11 +1647,19 @@ export default async function register(ctx) {
 						if (match?.is_customer) customerId = match.id;
 					}
 				}
+				// A project of that name in Ledger's Projects (the customer's above first, then one with no
+				// customer, then any one if it is the only one): the new project stands for it.
+				let lp = null;
+				if (ledgerProjects) {
+					const named = ledgerProjects.filter((x) => x.name.trim().toLowerCase() === p.name.trim().toLowerCase());
+					lp = named.find((x) => customerId !== null && String(x.entity_id) === String(customerId)) ?? named.find((x) => x.entity_id === null) ?? (named.length === 1 ? named[0] : null);
+				}
 				const r = await q(
-					`INSERT INTO ${S}.projects (name, customer_entity_id, bill_rate_cents, timesheet_project_id, timesheet_project_name, timesheet_client_name, created_by) VALUES ($1, $2, $3, $4, $1, $5, $6)
+					`INSERT INTO ${S}.projects (name, customer_entity_id, bill_rate_cents, timesheet_project_id, timesheet_project_name, timesheet_client_name, ledger_project_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 					ON CONFLICT (timesheet_project_id) DO UPDATE SET timesheet_project_name = EXCLUDED.timesheet_project_name RETURNING id, name`,
-					[p.name, customerId, p.rate_cents, p.id, p.client, who],
+					[lp ? lp.name.slice(0, 200) : p.name, lp ? lp.entity_id : customerId, p.rate_cents, p.id, p.name, p.client, lp ? lp.id : null, who],
 				);
+				if (lp) n.linked++;
 				projects.set(p.id, { id: r.rows[0].id, name: r.rows[0].name, timesheet_project_name: p.name, timesheet_client_name: p.client });
 				n.projects++;
 				return r.rows[0].id;
@@ -1574,7 +1730,7 @@ export default async function register(ctx) {
 			if (out.failed) parts.push(`${out.failed} couldn't be sent (tried again next time)`);
 			if (n.employees) parts.push(`${n.employees} new employees (set their pay rates)`);
 			if (n.projects) parts.push(`${n.projects} new projects`);
-			if (n.linked) parts.push(`${n.linked} linked to Ledger projects of the same name`);
+			if (n.linked) parts.push(`${n.linked} linked to projects of the same name in Ledger`);
 			if (n.skipped) parts.push(`${n.skipped} skipped (still running or no length)`);
 			if (!complete) parts.push("stopped at 10,000 entries: lower the days to pull");
 			const summary = `${parts.join("; ")}.`;
@@ -1644,6 +1800,7 @@ export default async function register(ctx) {
 			accounts: Object.fromEntries(["wages_expense_account", "employer_cost_account", "payroll_liabilities_account"].map((k) => [k, s[k] || null])),
 			billable_hours: await billableAccountIfMade(currencyOf(s)),
 			timesheet: { configured: Boolean(s.timesheet_api_key), auto_sync: s.timesheet_auto_sync === true, last_sync: await lastSync() },
+			shared_projects: sharedProjects(),
 		};
 	});
 
@@ -1817,6 +1974,13 @@ export default async function register(ctx) {
 				ctx.log.warn("could not follow a tag change", { entry: c.entry_id, tag: c.tag, error: String(e?.message ?? e) });
 			}
 		});
+
+	// At startup, in every organization: projects that stand for one in Ledger's Projects take its name and
+	// customer, in case they changed while the module wasn't running (or a restore brought older rows back).
+	if (ctx.projects)
+		setTimeout(() => {
+			ctx.orgs.forEach(() => followLedgerProjects()).catch((e) => ctx.log.warn("could not follow Ledger's projects", { error: String(e?.message ?? e) }));
+		}, 2000);
 
 	// Once at startup, in every organization (each step skips what is already done):
 	// - billings made before 0.4.0 have one journal entry for the whole billing: it gets the Billed link

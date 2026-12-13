@@ -127,7 +127,7 @@
 	const clean = (kids) => kids.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false);
 	const put = (el, ...kids) => el.replaceChildren(...clean(kids));
 	const $ = (id) => document.getElementById(id);
-	const st = { summary: null, employees: [], projects: [], customers: [], accounts: [], tab: "time" };
+	const st = { summary: null, employees: [], projects: [], customers: [], accounts: [], ledgerProjects: [], tab: "time" };
 	const canEdit = () => st.summary && st.summary.role !== "viewer";
 	// Root mode (the server says so): controls marked "Root" in red that reach any record, kept and reversible by Ledger.
 	const isRoot = () => st.summary?.root === true;
@@ -289,8 +289,8 @@
 
 	// ---- shared data ----------------------------------------------------------
 	async function loadShared() {
-		const [summary, employees, projects, customers, accounts] = await Promise.all([api("/summary"), api("/employees"), api("/projects"), api("/customers"), api("/accounts")]);
-		Object.assign(st, { summary, employees: employees.data, projects: projects.data, customers: customers.data, accounts: accounts.data });
+		const [summary, employees, projects, customers, accounts, shared] = await Promise.all([api("/summary"), api("/employees"), api("/projects"), api("/customers"), api("/accounts"), api("/ledger-projects")]);
+		Object.assign(st, { summary, employees: employees.data, projects: projects.data, customers: customers.data, accounts: accounts.data, ledgerProjects: shared.data });
 		drawTiles();
 	}
 	async function refreshSummary() {
@@ -832,36 +832,106 @@
 		const cust = customerSelect(p?.customer_entity_id, p?.customer_name);
 		const rate = h("input", { class: "num", inputmode: "decimal", placeholder: "the employee's rate", value: dollars(p?.bill_rate_cents) });
 		const active = h("input", { type: "checkbox", checked: p?.is_active ?? true });
-		// A timesheet.io project is its own project here, billed to a customer, or linked to a project made in Ledger.
-		const ledgerProjects = p?.timesheet_project_id ? st.projects.filter((x) => !x.timesheet_project_id && x.id !== p.id) : [];
-		const link = ledgerProjects.length
-			? h("select", {}, h("option", { value: "" }, "Its own project, billed to a customer"), h("optgroup", { label: "Projects in Ledger" }, ledgerProjects.map((x) => h("option", { value: x.id }, `${x.name}${x.customer_name ? ` (${x.customer_name})` : ""}${x.is_active ? "" : " (inactive)"}`))))
+		const shared = st.summary?.shared_projects === true;
+		const linkedTo = p?.ledger_project_id ?? null;
+
+		// Ledger's Projects (Ledger 0.46.0): the project here stands for one there, whose name and customer it takes.
+		const ledger = shared
+			? h(
+					"select",
+					{},
+					h("option", { value: "" }, "None: this module only"),
+					h("option", { value: "new" }, p ? "+ Add this project to Ledger's Projects" : "+ Add it to Ledger's Projects"),
+					st.ledgerProjects.length > 0 &&
+						h(
+							"optgroup",
+							{ label: "Ledger's Projects" },
+							st.ledgerProjects
+								.filter((x) => x.status === "active" || String(x.id) === String(linkedTo))
+								.map((x) => h("option", { value: x.id }, `${x.name}${x.customer_name ? ` · ${x.customer_name}` : " · internal"}${x.code ? ` (${x.code})` : ""}${x.status === "closed" ? " · closed" : ""}`)),
+						),
+				)
 			: null;
+		if (ledger) ledger.value = linkedTo !== null ? String(linkedTo) : p ? "" : "new";
+
+		// A timesheet.io project can also hand its time to another project here (made in Ledger by hand).
+		const others = p?.timesheet_project_id ? st.projects.filter((x) => !x.timesheet_project_id && x.id !== p.id) : [];
+		const merge = others.length
+			? h("select", {}, h("option", { value: "" }, "Keep it here"), others.map((x) => h("option", { value: x.id }, `${x.name}${x.customer_name ? ` (${x.customer_name})` : ""}${x.is_active ? "" : " (inactive)"}`)))
+			: null;
+
+		const ownHelp = h("small", { class: "muted" });
 		const own = h(
 			"div",
 			{},
-			h("div", { class: "row" }, field("Name", name, p?.timesheet_project_name && p.timesheet_project_name !== p.name ? `In timesheet.io: ${p.timesheet_project_name}` : p?.timesheet_project_id && "Follows timesheet.io's name until you change it.")),
-			h("div", { class: "row" }, field("Customer billed for it", cust, p?.timesheet_client_name && `Client in timesheet.io: ${p.timesheet_client_name}`), field(`Billing rate per hour (${cur()})`, rate, "Empty: each employee's own rate.")),
-			h("div", { class: "row" }, h("label", { class: "check" }, active, "Active")),
+			h("div", { class: "row" }, field("Name", name, p?.timesheet_project_name && p.timesheet_project_name !== p.name ? `In timesheet.io: ${p.timesheet_project_name}` : p?.timesheet_project_id && !linkedTo && "Follows timesheet.io's name until you change it.")),
+			h("div", { class: "row" }, field("Customer billed for it", cust, p?.timesheet_client_name && `Client in timesheet.io: ${p.timesheet_client_name}`)),
+			ownHelp,
 		);
-		const linkHelp = h("p", { class: "muted", hidden: true }, "Its time moves to the project chosen, and from then on its timesheet.io tasks go there. That project keeps its own name, customer and rate, and its time made in Ledger is sent to timesheet.io under this project.");
-		if (link) link.addEventListener("change", () => ((own.hidden = Boolean(link.value)), (linkHelp.hidden = !link.value)));
+		const local = h("div", {}, h("div", { class: "row" }, field(`Billing rate per hour (${cur()})`, rate, "Empty: each employee's own rate."), h("label", { class: "check" }, active, "Active")));
+		const mergeHelp = h("p", { class: "muted", hidden: true }, "Its time moves to that project, and from then on its timesheet.io tasks go there. That project keeps its own name, customer and rate, and its hand-entered time is sent to timesheet.io under this project.");
+		const redraw = () => {
+			const merging = Boolean(merge?.value);
+			const pick = ledger?.value ?? "";
+			// Another Ledger project chosen: its name and customer are used, nothing to fill in.
+			const fromLedger = pick !== "" && pick !== "new" && pick !== String(linkedTo);
+			own.hidden = merging || fromLedger;
+			local.hidden = merging;
+			mergeHelp.hidden = !merging;
+			if (ledger) ledger.closest("label").hidden = merging;
+			ownHelp.textContent = pick === "" ? "" : pick === "new" ? "Added to Ledger's Projects with this name and customer, for every module." : "Name and customer are Ledger's: a change here changes them in Ledger's Projects, for every module.";
+		};
+		ledger?.addEventListener("change", redraw);
+		merge?.addEventListener("change", redraw);
+
 		dialog(
 			p ? p.name : "New project",
-			h("div", {}, link && h("div", { class: "row" }, field("Link to", link, "A timesheet.io project can be billed to a customer, or linked to a project made in Ledger.")), linkHelp, own),
+			h(
+				"div",
+				{},
+				ledger && h("div", { class: "row" }, field("Project in Ledger", ledger, "Ledger's Projects are shared by every module: invoices, quotes and these hours can belong to the same project.")),
+				own,
+				local,
+				merge && h("div", { class: "row" }, field("Move its time to", merge, "Or hand this timesheet.io project's time to a project made here by hand.")),
+				mergeHelp,
+			),
 			p ? "Save" : "Add project",
 			async () => {
-				if (link?.value) {
-					await send("POST", `/projects/${p.id}/link`, { project_id: Number(link.value) });
+				if (merge?.value) {
+					await send("POST", `/projects/${p.id}/link`, { project_id: Number(merge.value) });
 				} else {
-					const b = { name: name.value, customer_entity_id: cust.value ? Number(cust.value) : null, bill_rate_cents: rate.value.trim() === "" ? null : toCents(rate.value), is_active: active.checked };
-					const r = await (p ? send("PATCH", `/projects/${p.id}`, b) : send("POST", "/projects", b));
+					const pick = ledger?.value ?? "";
+					const fromLedger = pick !== "" && pick !== "new" && pick !== String(linkedTo);
+					const b = { bill_rate_cents: rate.value.trim() === "" ? null : toCents(rate.value), is_active: active.checked };
+					if (!fromLedger) Object.assign(b, { name: name.value, customer_entity_id: cust.value ? Number(cust.value) : null });
+					let r;
+					if (!p) r = await send("POST", "/projects", { ...b, ...(pick === "" ? { local_only: true } : pick === "new" ? {} : { ledger_project_id: Number(pick) }) });
+					else {
+						const unlink = shared && pick === "" && linkedTo !== null;
+						if (unlink) await send("POST", `/projects/${p.id}/ledger-project`, { ledger_project_id: null });
+						if (fromLedger) await send("POST", `/projects/${p.id}/ledger-project`, { ledger_project_id: Number(pick) });
+						r = await send("PATCH", `/projects/${p.id}`, b);
+						if (pick === "new") await send("POST", `/projects/${p.id}/ledger-project`, { ledger_project_id: "new" });
+					}
 					if (r?.also_billed) say(`Also billed to that customer: ${r.also_billed} other ${r.also_billed === 1 ? "project" : "projects"} of the same timesheet.io client.`);
 				}
 				await loadShared();
 				await showPeople();
 			},
 		);
+		redraw();
+	}
+
+	async function moveToLedger(count) {
+		if (!confirm(`Add ${count} ${count === 1 ? "project" : "projects"} to Ledger's Projects?\n\nEach is added there (or matched to the one there with the same name and customer) and from then on takes its name and customer from there, where every module sees it. Billing rates and timesheet.io links stay here.`)) return;
+		try {
+			const r = await send("POST", "/projects/to-ledger", {});
+			say(r.failed.length ? `${r.added} added to Ledger's Projects; ${r.failed.length} not: ${r.failed.join("; ")}` : `${r.added} ${r.added === 1 ? "project is" : "projects are"} in Ledger's Projects now.`, r.failed.length > 0);
+		} catch (e) {
+			say(e.message, true);
+		}
+		await loadShared();
+		await showPeople();
 	}
 
 	async function showPeople() {
@@ -887,13 +957,26 @@
 							),
 						),
 					),
-			h("div", { class: "top", style: "margin-top: 1.5rem" }, h("h2", { style: "margin: 0" }, "Projects"), canEdit() && h("button", { class: "plain", onclick: () => projectDialog(null) }, "Add project")),
-			h("p", { class: "muted" }, "A project says which customer its billable hours are billed to. Customers are Ledger's shared Entities. A project from timesheet.io can be billed to a customer or linked to a project made in Ledger (Edit)."),
+			h(
+				"div",
+				{ class: "top", style: "margin-top: 1.5rem" },
+				h("h2", { style: "margin: 0" }, "Projects"),
+				h(
+					"div",
+					{ style: "display: flex; gap: 0.5rem; flex-wrap: wrap" },
+					(() => {
+						const unlinked = st.projects.filter((p) => p.ledger_project_id === null).length;
+						return canEdit() && st.summary?.shared_projects && unlinked > 0 && h("button", { class: "plain", onclick: () => moveToLedger(unlinked) }, `Add ${unlinked} to Ledger's Projects`);
+					})(),
+					canEdit() && h("button", { class: "plain", onclick: () => projectDialog(null) }, "Add project"),
+				),
+			),
+			h("p", { class: "muted" }, st.summary?.shared_projects ? "A project says which customer its billable hours are billed to. Linked to Ledger's Projects (Edit), it shares its name and customer with every module." : "A project says which customer its billable hours are billed to. Customers are Ledger's shared Entities. A project from timesheet.io can be billed to a customer or hand its time to a project made here (Edit)."),
 			st.projects.length === 0
 				? empty("No projects yet.")
 				: table(
 						["Project", "Customer", "#Billing rate", "", ""],
-						st.projects.map((p) => h("tr", {}, h("td", {}, p.name), h("td", {}, p.customer_name ?? chip("choose a customer", "warn"), !p.customer_name && p.timesheet_client_name ? h("div", {}, h("small", {}, `timesheet.io client: ${p.timesheet_client_name}`)) : null), h("td", { class: "n" }, p.bill_rate_cents === null ? h("span", { class: "muted" }, "employee's") : `${money(p.bill_rate_cents)} /h`), h("td", {}, !p.is_active && chip("inactive"), p.timesheet_project_id && chip(p.timesheet_project_name && p.timesheet_project_name !== p.name ? `timesheet.io: ${p.timesheet_project_name}` : "timesheet.io")), h("td", {}, edit(projectDialog, p)))),
+						st.projects.map((p) => h("tr", {}, h("td", {}, p.name), h("td", {}, p.customer_name ?? chip("choose a customer", "warn"), !p.customer_name && p.timesheet_client_name ? h("div", {}, h("small", {}, `timesheet.io client: ${p.timesheet_client_name}`)) : null), h("td", { class: "n" }, p.bill_rate_cents === null ? h("span", { class: "muted" }, "employee's") : `${money(p.bill_rate_cents)} /h`), h("td", {}, !p.is_active && chip("inactive"), p.ledger_project && (p.ledger_project.missing ? chip("not in Ledger's Projects", "warn") : chip(p.ledger_project.status === "closed" ? "Ledger · closed" : "Ledger")), p.timesheet_project_id && chip(p.timesheet_project_name && p.timesheet_project_name !== p.name ? `timesheet.io: ${p.timesheet_project_name}` : "timesheet.io")), h("td", {}, edit(projectDialog, p)))),
 					),
 		);
 	}
