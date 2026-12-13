@@ -163,7 +163,7 @@ export default async function register(ctx) {
 		return ctx.response(201, { id: c.id, name: c.name });
 	});
 
-	const PROJ = `id, name, customer_entity_id, bill_rate_cents, timesheet_project_id, timesheet_client_name, is_active, created_at`;
+	const PROJ = `id, name, customer_entity_id, bill_rate_cents, timesheet_project_id, timesheet_project_name, timesheet_client_name, is_active, created_at`;
 
 	async function projectFields(b, partial) {
 		const f = {};
@@ -197,10 +197,53 @@ export default async function register(ctx) {
 		if (keys.length === 0) throw bad("nothing to change");
 		const { rows } = await q(`UPDATE ${S}.projects SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1 RETURNING ${PROJ}`, [id, ...keys.map((k) => f[k])]);
 		if (rows.length === 0) throw new ctx.HttpError(404, "no such project");
+		// A customer chosen for a timesheet.io client's project goes to that client's other projects that have none yet.
+		const also = f.customer_entity_id && rows[0].timesheet_client_name
+			? (await q(`UPDATE ${S}.projects SET customer_entity_id = $2 WHERE id <> $1 AND customer_entity_id IS NULL AND timesheet_client_name = $3 RETURNING id`, [id, f.customer_entity_id, rows[0].timesheet_client_name])).rows.map((r) => r.id)
+			: [];
 		if (f.customer_entity_id !== undefined || f.bill_rate_cents !== undefined || f.name !== undefined) {
-			await q(`UPDATE ${S}.time_entries t SET clearing_status = 'pending' WHERE t.project_id = $1 AND t.billable AND ${UNBILLED}`, [id]);
+			await q(`UPDATE ${S}.time_entries t SET clearing_status = 'pending' WHERE t.project_id = ANY($1::bigint[]) AND t.billable AND ${UNBILLED}`, [[id, ...also]]);
 			await clearingFor(req);
 		}
+		await refreshTodos();
+		return { ...rows[0], also_billed: also.length };
+	});
+
+	// Links a project from timesheet.io (:id) to one made in Ledger (project_id): its time moves there,
+	// and from then on its tasks are pulled into that project and the Ledger project's time is sent to
+	// timesheet.io under it. The Ledger project keeps its name, customer and rate (it takes the timesheet.io
+	// project's where it has none); the timesheet.io project's own row goes. To bill a timesheet.io
+	// project to a customer instead, choose the customer on the project itself (PATCH).
+	ctx.route("POST", "/projects/:id/link", async (req) => {
+		const id = paramId(req, "project");
+		const to = idOf(body(req).project_id, "project");
+		if (to === id) throw bad("Choose another project to link it to.");
+		const { rows: pair } = await q(`SELECT id, name, timesheet_project_id FROM ${S}.projects WHERE id = ANY($1::bigint[])`, [[id, to]]);
+		const from = pair.find((p) => String(p.id) === String(id));
+		const into = pair.find((p) => String(p.id) === String(to));
+		if (!from) throw new ctx.HttpError(404, "no such project");
+		if (!into) throw bad("no such project to link it to");
+		if (!from.timesheet_project_id) throw bad(`${from.name} isn't a timesheet.io project: only those are linked to a project in Ledger.`);
+		if (into.timesheet_project_id) throw new ctx.HttpError(409, `${into.name} is already linked to a timesheet.io project.`);
+		// One statement, so it happens whole or not at all: the time moves, the timesheet.io project's row
+		// goes and the Ledger project takes its timesheet.io link (the delete runs first: it feeds the update).
+		const { rows } = await q(
+			`WITH moved AS (UPDATE ${S}.time_entries SET project_id = $2, updated_at = now() WHERE project_id = $1 RETURNING id),
+			gone AS (DELETE FROM ${S}.projects WHERE id = $1 AND timesheet_project_id IS NOT NULL RETURNING *)
+			UPDATE ${S}.projects p SET timesheet_project_id = g.timesheet_project_id, timesheet_project_name = g.timesheet_project_name, timesheet_client_name = g.timesheet_client_name,
+				customer_entity_id = COALESCE(p.customer_entity_id, g.customer_entity_id), bill_rate_cents = COALESCE(p.bill_rate_cents, g.bill_rate_cents),
+				is_active = p.is_active OR g.is_active
+			FROM gone g WHERE p.id = $2 AND p.timesheet_project_id IS NULL
+			RETURNING ${PROJ.split(", ").map((c) => `p.${c}`).join(", ")}, (SELECT count(*)::int FROM moved) AS moved`,
+			[id, to],
+		);
+		if (rows.length === 0) throw new ctx.HttpError(409, "One of the projects just changed. Try again.");
+		// Customer and rate may differ: the moved billable hours go to the clearing account again. The Ledger
+		// project's own time that stayed in Ledger only (it had no timesheet.io project) is sent there now.
+		await q(`UPDATE ${S}.time_entries t SET clearing_status = 'pending' WHERE t.project_id = $1 AND t.billable AND ${UNBILLED}`, [to]);
+		await q(`UPDATE ${S}.time_entries SET push_status = 'pending', push_error = '' WHERE project_id = $1 AND push_status = 'ledger_only'`, [to]);
+		await clearingFor(req);
+		pushSoon(req);
 		await refreshTodos();
 		return rows[0];
 	});
@@ -1372,9 +1415,9 @@ export default async function register(ctx) {
 				else if (r.email) byEmail.set(r.email, r.id);
 			}
 			const projects = new Map();
-			for (const r of (await q(`SELECT id, name, timesheet_project_id, timesheet_client_name FROM ${S}.projects WHERE timesheet_project_id IS NOT NULL`)).rows) projects.set(r.timesheet_project_id, r);
+			for (const r of (await q(`SELECT id, name, timesheet_project_id, timesheet_project_name, timesheet_client_name FROM ${S}.projects WHERE timesheet_project_id IS NOT NULL`)).rows) projects.set(r.timesheet_project_id, r);
 
-			const n = { added: 0, updated: 0, removed: 0, kept: 0, skipped: 0, employees: 0, projects: 0 };
+			const n = { added: 0, updated: 0, removed: 0, kept: 0, skipped: 0, employees: 0, projects: 0, linked: 0 };
 			const seen = new Set();
 			// Ledger wins: send Ledger's version back on the push after the pull.
 			const keep = async (have) => {
@@ -1414,21 +1457,54 @@ export default async function register(ctx) {
 				if (!p) return null;
 				const have = projects.get(p.id);
 				if (have) {
-					if (have.name !== p.name || have.timesheet_client_name !== p.client) {
-						await q(`UPDATE ${S}.projects SET name = $2, timesheet_client_name = $3 WHERE id = $1`, [have.id, p.name, p.client]);
-						have.name = p.name;
-						have.timesheet_client_name = p.client;
+					if (have.timesheet_project_name !== p.name || have.timesheet_client_name !== p.client) {
+						// Renamed in timesheet.io: the project follows, unless it has a name of its own in Ledger
+						// (renamed there, or a Ledger project the timesheet.io project was linked to).
+						const r = await q(
+							`UPDATE ${S}.projects SET name = CASE WHEN name = timesheet_project_name THEN $2 ELSE name END, timesheet_project_name = $2, timesheet_client_name = $3 WHERE id = $1 RETURNING name`,
+							[have.id, p.name, p.client],
+						);
+						Object.assign(have, { name: r.rows[0]?.name ?? have.name, timesheet_project_name: p.name, timesheet_client_name: p.client });
 					}
 					return have.id;
 				}
-				// The customer is only matched to one that already exists; a person assigns the rest on the Projects tab.
-				const match = p.client ? await ctx.entities.find(p.client) : null;
+				// A project made in Ledger with the same name, not linked yet, is linked to it. Otherwise a new
+				// project: its customer is the one the same timesheet.io client's other projects are billed to (those
+				// still as timesheet.io has them first: a linked Ledger project has a customer of its own),
+				// else a customer with the client's name. A person links or assigns the rest on the People tab.
+				const same = (await q(`SELECT id, name FROM ${S}.projects WHERE timesheet_project_id IS NULL AND lower(btrim(name)) = lower(btrim($1)) ORDER BY is_active DESC, id LIMIT 1`, [p.name])).rows[0];
+				if (same) {
+					const r = await q(
+						`UPDATE ${S}.projects SET timesheet_project_id = $2, timesheet_project_name = $3, timesheet_client_name = $4, bill_rate_cents = COALESCE(bill_rate_cents, $5)
+						WHERE id = $1 AND timesheet_project_id IS NULL AND NOT EXISTS (SELECT 1 FROM ${S}.projects WHERE timesheet_project_id = $2) RETURNING id, name`,
+						[same.id, p.id, p.name, p.client, p.rate_cents],
+					);
+					if (r.rows.length) {
+						await q(`UPDATE ${S}.time_entries SET push_status = 'pending', push_error = '' WHERE project_id = $1 AND push_status = 'ledger_only'`, [same.id]);
+						projects.set(p.id, { id: same.id, name: same.name, timesheet_project_name: p.name, timesheet_client_name: p.client });
+						n.linked++;
+						return same.id;
+					}
+				}
+				let customerId = null;
+				if (p.client) {
+					const before = (
+						await q(`SELECT customer_entity_id FROM ${S}.projects WHERE timesheet_client_name = $1 AND customer_entity_id IS NOT NULL GROUP BY customer_entity_id
+						ORDER BY count(*) FILTER (WHERE name = timesheet_project_name) DESC, count(*) DESC, customer_entity_id LIMIT 1`, [p.client])
+					).rows[0];
+					const known = before ? await ctx.entities.get(Number(before.customer_entity_id)).catch(() => null) : null;
+					if (known?.is_customer && known.is_active !== false) customerId = known.id;
+					else {
+						const match = await ctx.entities.find(p.client);
+						if (match?.is_customer) customerId = match.id;
+					}
+				}
 				const r = await q(
-					`INSERT INTO ${S}.projects (name, customer_entity_id, bill_rate_cents, timesheet_project_id, timesheet_client_name, created_by) VALUES ($1, $2, $3, $4, $5, $6)
-					ON CONFLICT (timesheet_project_id) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
-					[p.name, match?.is_customer ? match.id : null, p.rate_cents, p.id, p.client, who],
+					`INSERT INTO ${S}.projects (name, customer_entity_id, bill_rate_cents, timesheet_project_id, timesheet_project_name, timesheet_client_name, created_by) VALUES ($1, $2, $3, $4, $1, $5, $6)
+					ON CONFLICT (timesheet_project_id) DO UPDATE SET timesheet_project_name = EXCLUDED.timesheet_project_name RETURNING id, name`,
+					[p.name, customerId, p.rate_cents, p.id, p.client, who],
 				);
-				projects.set(p.id, { id: r.rows[0].id, name: p.name, timesheet_client_name: p.client });
+				projects.set(p.id, { id: r.rows[0].id, name: r.rows[0].name, timesheet_project_name: p.name, timesheet_client_name: p.client });
 				n.projects++;
 				return r.rows[0].id;
 			}
@@ -1498,6 +1574,7 @@ export default async function register(ctx) {
 			if (out.failed) parts.push(`${out.failed} couldn't be sent (tried again next time)`);
 			if (n.employees) parts.push(`${n.employees} new employees (set their pay rates)`);
 			if (n.projects) parts.push(`${n.projects} new projects`);
+			if (n.linked) parts.push(`${n.linked} linked to Ledger projects of the same name`);
 			if (n.skipped) parts.push(`${n.skipped} skipped (still running or no length)`);
 			if (!complete) parts.push("stopped at 10,000 entries: lower the days to pull");
 			const summary = `${parts.join("; ")}.`;

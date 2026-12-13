@@ -538,6 +538,62 @@ await ok(call("POST", "/api/v1/auth/root", { on: false }));
 assert.equal((await ok(m("GET", "/summary"))).root, false);
 step("root mode: billed time changed and a posted pay run deleted, all logged by Ledger");
 
+// Linking: timesheet.io projects to projects made in Ledger, or to customers
+const projectsNow = async () => (await ok(m("GET", "/projects"))).data;
+const design = await ok(m("POST", "/projects", { name: "Design", customer_entity_id: cust.id }), 201);
+const support = await ok(m("POST", "/projects", { name: "Support" }), 201);
+const handDesign = await ok(m("POST", "/time", { employee_id: ana.id, project_id: design.id, work_date: day(1), minutes: 45, description: "Design by hand" }), 201);
+const handSupport = await ok(m("POST", "/time", { employee_id: ana.id, project_id: support.id, work_date: day(1), minutes: 30, description: "Support by hand" }), 201);
+await settle();
+assert.equal((await entryBy((t) => t.id === handSupport.id)).push_status, "ledger_only");
+const pDesign = { id: "p-design", title: "design ", employer: "Acme Corp", salary: "0" };
+const pMobile = { id: "p-mobile", title: "Mobile app", employer: "Acme Corp", salary: "0" };
+const mtask = (id, project, title) => ({ id, user: "u-ana", member: { uid: "u-ana", firstname: "Ana", lastname: "Silva", email: "ana@example.com", displayName: "Ana Silva" }, project, typeId: 0, running: false, deleted: false, billable: true, billed: false, paid: false, description: title, startDateTime: `${day(1)}T09:00:00+02:00`, endDateTime: `${day(1)}T10:00:00+02:00`, duration: 0, durationBreak: 0, lastUpdate: 5000 });
+await fetch(`${mock}/__tasks`, { method: "POST", body: JSON.stringify([...(await mockTasks()), mtask("x1", pDesign, "Design in timesheet.io"), mtask("x2", pMobile, "Mobile in timesheet.io")]) });
+const s9 = await settle();
+assert.equal(s9.projects, 1, s9.summary); // Mobile app is new; "design " is the Ledger project Design
+assert.match(s9.summary, /1 linked to Ledger projects/);
+let ps = await projectsNow();
+const designNow = ps.find((p) => p.id === design.id);
+assert.deepEqual([designNow.name, designNow.timesheet_project_id, designNow.customer_entity_id], ["Design", "p-design", cust.id]); // keeps its own name and customer
+assert.equal((await entryBy((t) => t.description === "Design in timesheet.io")).project_id, design.id);
+await settle();
+assert.equal((await entryBy((t) => t.id === handDesign.id)).push_status, "synced"); // sent to timesheet.io under p-design
+assert.equal((await mockTasks()).find((t) => t.description === "Design by hand" && !t.deleted)?.project.id, "p-design");
+const mobile = ps.find((p) => p.timesheet_project_id === "p-mobile");
+assert.equal(mobile.customer_entity_id, acme.id); // the customer Acme Corp's other project is billed to
+// A timesheet.io project linked to a project made in Ledger: its time moves there
+await ok(m("POST", `/projects/${support.id}/link`, { project_id: design.id }), 422); // Support isn't from timesheet.io
+await ok(m("POST", `/projects/${mobile.id}/link`, { project_id: design.id }), 409); // Design already is linked
+await ok(m("POST", `/projects/${mobile.id}/link`, { project_id: mobile.id }), 422);
+await ok(m("POST", `/projects/${mobile.id}/link`, {}), 422);
+const linked = await ok(m("POST", `/projects/${mobile.id}/link`, { project_id: support.id }));
+assert.deepEqual([linked.name, linked.timesheet_project_id, linked.customer_entity_id, linked.moved], ["Support", "p-mobile", acme.id, 1]);
+ps = await projectsNow();
+assert.equal(ps.some((p) => p.id === mobile.id), false);
+assert.equal((await entryBy((t) => t.description === "Mobile in timesheet.io")).project_id, support.id);
+await ok(m("POST", `/projects/${mobile.id}/link`, { project_id: support.id }), 404);
+await settle();
+assert.equal((await entryBy((t) => t.id === handSupport.id)).push_status, "synced");
+assert.equal((await mockTasks()).find((t) => t.description === "Support by hand" && !t.deleted)?.project.id, "p-mobile");
+// Renamed in timesheet.io: a Ledger project keeps its name; timesheet.io's own projects follow
+await fetch(`${mock}/__tasks`, { method: "POST", body: JSON.stringify((await mockTasks()).map((t) => (t.project?.id === "p-mobile" ? { ...t, project: { ...pMobile, title: "Mobile app 2" }, lastUpdate: t.lastUpdate + 1 } : t))) });
+const s10 = await settle();
+assert.equal(s10.projects, 0, s10.summary);
+const supportNow = (await projectsNow()).find((p) => p.id === support.id);
+assert.deepEqual([supportNow.name, supportNow.timesheet_project_name], ["Support", "Mobile app 2"]);
+// A customer chosen for one of a timesheet.io client's projects goes to its others that have none
+const initech = (id, title) => ({ id, title, employer: "Initech", salary: "0" });
+await fetch(`${mock}/__tasks`, { method: "POST", body: JSON.stringify([...(await mockTasks()), mtask("x3", initech("p-i1", "Initech site"), "I1"), mtask("x4", initech("p-i2", "Initech app"), "I2")]) });
+assert.equal((await settle()).projects, 2);
+ps = await projectsNow();
+const [i1, i2] = ["p-i1", "p-i2"].map((id) => ps.find((p) => p.timesheet_project_id === id));
+assert.deepEqual([i1.customer_entity_id, i2.customer_entity_id], [null, null]);
+const initechCo = await ok(m("POST", "/customers", { name: "Initech Inc" }), 201);
+assert.equal((await ok(m("PATCH", `/projects/${i1.id}`, { customer_entity_id: initechCo.id }))).also_billed, 1);
+assert.equal((await projectsNow()).find((p) => p.id === i2.id).customer_entity_id, initechCo.id);
+step("timesheet.io projects linked to Ledger projects (by name or by hand) and to customers");
+
 const sum = await ok(m("GET", "/summary"));
 assert.equal(sum.accounts.wages_expense_account, "5200");
 assert.equal(JSON.stringify(sum).includes("ts_test"), false);

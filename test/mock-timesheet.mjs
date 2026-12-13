@@ -35,6 +35,7 @@ createServer((req, res) => {
 		if (req.url === "/__tasks") {
 			if (req.method === "GET") return json(200, tasks);
 			tasks = JSON.parse(body);
+			for (const t of tasks) if (t.project?.id) projects[t.project.id] ??= t.project; // new projects can take new tasks
 			return json(200, { count: tasks.length });
 		}
 		if (req.headers.authorization !== `ApiKey ${KEY}`) return json(401, { message: "unauthorized" });

@@ -180,8 +180,18 @@ The sync goes both ways.
 
 - each person is matched to an employee by email, or added as a new employee
   with no pay rate (a dashboard to-do asks for it);
-- each project is added with its hourly rate; its client is matched to a
-  customer already in Entities with the same name, otherwise you choose one;
+- each project is linked to a project made in Ledger with the same name, or
+  else added with its hourly rate; a new project is billed to the customer
+  another project of the same client is billed to, else to a customer already
+  in Entities with the client's name, otherwise you choose one;
+- **linking** (0.18.0): on the People tab (Projects), Edit on a timesheet.io
+  project offers *Link to*: bill it to a customer (choosing a customer for one
+  of a client's projects also gives it to that client's other projects that
+  have none), or link it to a project made in Ledger. Linked, its time moves to
+  that project and later tasks go there; the Ledger project keeps its name,
+  customer and rate, and its hand-entered time is sent to timesheet.io under
+  the linked project. One timesheet.io project per Ledger project. A project's
+  name can be changed in Ledger; a renamed one no longer follows timesheet.io's;
 - each finished task becomes a time entry: its length minus its breaks, on the
   day it started, billable or not as in timesheet.io. Running timers, mileage
   and calls are left out; a task that is running again keeps the hours Ledger
